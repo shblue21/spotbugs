@@ -23,10 +23,12 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
@@ -47,6 +49,7 @@ import org.apache.bcel.generic.IFNONNULL;
 import org.apache.bcel.generic.IFNULL;
 import org.apache.bcel.generic.INVOKEDYNAMIC;
 import org.apache.bcel.generic.INVOKEINTERFACE;
+import org.apache.bcel.generic.INVOKESTATIC;
 import org.apache.bcel.generic.INVOKEVIRTUAL;
 import org.apache.bcel.generic.Instruction;
 import org.apache.bcel.generic.InstructionHandle;
@@ -118,6 +121,7 @@ import edu.umd.cs.findbugs.ba.vna.ValueNumber;
 import edu.umd.cs.findbugs.ba.vna.ValueNumberDataflow;
 import edu.umd.cs.findbugs.ba.vna.ValueNumberFrame;
 import edu.umd.cs.findbugs.ba.vna.ValueNumberSourceInfo;
+import edu.umd.cs.findbugs.bcel.generic.NULL2Z;
 import edu.umd.cs.findbugs.bcel.generic.NullnessConversationInstruction;
 import edu.umd.cs.findbugs.classfile.CheckedAnalysisException;
 import edu.umd.cs.findbugs.classfile.ClassDescriptor;
@@ -1337,6 +1341,119 @@ public class FindNullDeref implements Detector, UseAnnotationDatabase, NullDeref
         return result;
     }
 
+    // A null check and its result have different value numbers. Follow the
+    // result to a static guard that must run before this use.
+    private boolean guardedUse(Location use, ValueNumber value, Collection<Location> nullSources) {
+        try {
+            BitSet dominators = classContext.getNonExceptionDominatorsAnalysis(method)
+                    .getAllDominatorsOf(use.getBasicBlock());
+            Map<ValueNumber, Location> tests = new HashMap<>();
+            // Visit definitions before uses without sorting the whole method for each warning.
+            Iterator<BasicBlock> blocks = classContext.getDepthFirstSearch(method).topologicalSortIterator();
+            while (blocks.hasNext()) {
+                BasicBlock block = blocks.next();
+                if (!dominators.get(block.getLabel())) {
+                    continue;
+                }
+                for (Iterator<InstructionHandle> it = block.instructionIterator(); it.hasNext();) {
+                    InstructionHandle handle = it.next();
+                    if (handle.getPosition() >= use.getHandle().getPosition()) {
+                        break;
+                    }
+                    Instruction ins = handle.getInstruction();
+                    if (ins instanceof NullnessConversationInstruction) {
+                        recordNullTest(new Location(handle, block), value, tests);
+                    } else if (ins instanceof INVOKESTATIC && !tests.isEmpty()
+                            && isGuardCall(new Location(handle, block), tests)) {
+                        return method.getCode().getExceptionTable().length == 0 || !reachesHandler(nullSources);
+                    }
+                }
+            }
+        } catch (CheckedAnalysisException ignored) {
+            // Keep the warning if the guard cannot be analyzed.
+        }
+        return false;
+    }
+
+    private void recordNullTest(Location loc, ValueNumber value, Map<ValueNumber, Location> tests)
+            throws DataflowAnalysisException {
+        ValueNumberFrame before = vnaDataflow.getFactAtLocation(loc);
+        ValueNumberFrame after = vnaDataflow.getFactAfterLocation(loc);
+        if (before.isValid() && after.isValid() && value.equals(before.getTopValue())) {
+            tests.put(after.getTopValue(), loc);
+        }
+    }
+
+    private boolean isGuardCall(Location loc, Map<ValueNumber, Location> tests) throws CheckedAnalysisException {
+        ConstantPoolGen pool = classContext.getConstantPoolGen();
+        INVOKESTATIC call = (INVOKESTATIC) loc.getHandle().getInstruction();
+        if (!call.getSignature(pool).startsWith("(Z")) {
+            return false;
+        }
+        ValueNumberFrame frame = vnaDataflow.getFactAtLocation(loc);
+        if (!frame.isValid()) {
+            return false;
+        }
+        Location test = tests.get(frame.getStackValue(call.consumeStack(pool) - 1));
+        return test != null && test.compareTo(loc) < 0
+                && rejectsNull(XFactory.createXMethod(call, pool), test.getHandle().getInstruction() instanceof NULL2Z);
+    }
+
+    // Follow the guard's entry branch for the value of its first argument on null.
+    private static boolean rejectsNull(XMethod guard, boolean nullIsTrue) throws CheckedAnalysisException {
+        if (!guard.isResolved() || guard.isNative() || guard.isAbstract()) {
+            return false;
+        }
+        ReturnPathTypeDataflow paths = Global.getAnalysisCache()
+                .getMethodAnalysis(ReturnPathTypeDataflow.class, guard.getMethodDescriptor());
+        CFG cfg = paths.getCFG();
+        BasicBlock entry = cfg.getSuccessorWithEdgeType(cfg.getEntry(), Edge.START_EDGE);
+        if (entry == null || entry.isEmpty() || cfg.isFlagSet(CFG.FOUND_INEXACT_UNCONDITIONAL_THROWERS)) {
+            return false;
+        }
+        InstructionHandle branch = entry.getLastInstruction();
+        int opcode = branch.getInstruction().getOpcode();
+        if (opcode != Const.IFEQ && opcode != Const.IFNE) {
+            return false;
+        }
+        ValueNumberDataflow vna = Global.getAnalysisCache()
+                .getMethodAnalysis(ValueNumberDataflow.class, guard.getMethodDescriptor());
+        ValueNumberFrame before = vna.getFactAtLocation(new Location(branch, entry));
+        if (!before.isValid() || !before.getTopValue().equals(vna.getStartFact(cfg.getEntry()).getValue(0))) {
+            return false;
+        }
+        boolean takesBranch = nullIsTrue == (opcode == Const.IFNE);
+        Edge edge = cfg.getOutgoingEdgeWithType(entry, takesBranch ? Edge.IFCMP_EDGE : Edge.FALL_THROUGH_EDGE);
+        if (edge == null) {
+            return false;
+        }
+        ReturnPathType path = paths.getFactOnEdge(edge);
+        return path.isValid() && !path.canReturnNormally();
+    }
+
+    // Normal dominators ignore handlers, which may dereference the same value.
+    private boolean reachesHandler(Collection<Location> sources) {
+        if (sources.isEmpty()) {
+            return true;
+        }
+        BitSet visited = new BitSet();
+        LinkedList<BasicBlock> work = new LinkedList<>();
+        for (Location source : sources) {
+            work.add(source.getBasicBlock());
+        }
+        while (!work.isEmpty()) {
+            BasicBlock block = work.removeFirst();
+            if (block.isExceptionHandler()) {
+                return true;
+            }
+            if (!visited.get(block.getLabel())) {
+                visited.set(block.getLabel());
+                vnaDataflow.getCFG().successorIterator(block).forEachRemaining(work::add);
+            }
+        }
+        return false;
+    }
+
     boolean callToAssertionMethod(Location loc) {
 
         InstructionHandle h = loc.getHandle();
@@ -1486,6 +1603,10 @@ public class FindNullDeref implements Detector, UseAnnotationDatabase, NullDeref
             try {
                 UsagesRequiringNonNullValues usages = classContext.getUsagesRequiringNonNullValues(method);
                 pu = usages.get(loc, refValue, vnaDataflow);
+                Collection<? extends UsagesRequiringNonNullValues.Pair> uses = usages.getPairs(loc.getHandle().getPosition());
+                if (pu != null && uses.size() == 1 && guardedUse(loc, uses.iterator().next().vn, assignedNullLocationSet)) {
+                    return;
+                }
             } catch (DataflowAnalysisException | CFGBuilderException e) {
                 AnalysisContext.logError("Error getting UsagesRequiringNonNullValues for " + method, e);
             }
